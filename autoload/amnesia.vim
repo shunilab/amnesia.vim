@@ -1,6 +1,8 @@
 " amnesia.vim - Write Markdown without remembering Markdown
 " NotionLike Markdownコマンド本体（autoload・初回コマンド実行時にロード）
 
+let s:save_cpo = &cpo
+set cpo&vim
 
 " echoerr は例外を投げてスクリプトの実行を中断してしまい、また表示も
 " スタックトレース付きの2行になる。想定内のユーザー向けエラーは
@@ -19,6 +21,22 @@ function! s:is_url(text) abort
     return l:trimmed =~# '^\a[A-Za-z0-9+.-]*://\S\+$'
         \ || l:trimmed =~# '^www\.\S\+$'
         \ || l:trimmed =~# '^mailto:\S\+$'
+endfunction
+
+" MDImage 用：URL に加えて、相対パス（"/" を含む）や画像ファイル名も
+" リンク先として扱う。空白を含むものは alt テキストとみなす
+function! s:is_image_target(text) abort
+    let l:trimmed = trim(a:text)
+    if empty(l:trimmed) || l:trimmed =~# '\s'
+        return 0
+    endif
+    return s:is_url(l:trimmed)
+        \ || stridx(l:trimmed, '/') >= 0
+        \ || l:trimmed =~? '\.\%(png\|jpe\=g\|gif\|svg\|webp\|avif\|bmp\|ico\)$'
+endfunction
+
+function! s:is_blank(line) abort
+    return a:line =~# '^\s*$'
 endfunction
 
 function! s:has_visual_selection(opts) abort
@@ -81,39 +99,32 @@ function! s:move_cursor_and_startinsert(line_num, col) abort
     startinsert
 endfunction
 
-function! s:move_cursor_to_delim(line_num, delim, ...) abort
-    let l:line = getline(a:line_num)
-    let l:start_col = a:0 > 0 ? a:1 : 0
-    let l:col = match(l:line, '\V' . escape(a:delim, '\'), l:start_col)
-    if l:col >= 0
-        call s:move_cursor_and_startinsert(a:line_num, l:col + 1)
+" "[primary](url)" のうち空欄側（which: 'primary' / 'url'）へカーソルを移して
+" 挿入モードに入る。区切り文字を検索するとテキスト中の "(" 等に誤って
+" 止まるため、挿入した文字列の長さから位置を直接計算する
+function! s:focus_bracket(line_num, start_col, kind, primary, which) abort
+    let l:offset = strlen(a:kind.prefix) + 1
+    if a:which ==# 'url'
+        let l:offset += strlen(a:primary) + 2
     endif
+    call s:move_cursor_and_startinsert(a:line_num, a:start_col + l:offset)
 endfunction
 
-" link と image の "[" / "(" へのカーソル移動は同一ロジックのため共有する
-function! s:move_cursor_to_bracket_open(line_num, ...) abort
-    call call(function('s:move_cursor_to_delim'), [a:line_num, '['] + a:000)
-endfunction
-
-function! s:move_cursor_to_paren_open(line_num, ...) abort
-    call call(function('s:move_cursor_to_delim'), [a:line_num, '('] + a:000)
-endfunction
-
-" link/image共通：[primary_key](url) 形式の引数から挿入内容を組み立てる
-function! s:build_bracket_insert_spec(cmd_name, primary_key, args) abort
+" link/image共通：[primary](url) 形式の引数から挿入内容を組み立てる
+function! s:build_bracket_insert_spec(kind, args) abort
     if len(a:args) > 2
-        return {'error': a:cmd_name . ' accepts at most 2 arguments: [' . a:primary_key . '] [url]'}
+        return {'error': a:kind.cmd . ' accepts at most 2 arguments: [' . a:kind.primary_key . '] [url]'}
     endif
 
     if len(a:args) == 2
-        return {a:primary_key: a:args[0], 'url': a:args[1]}
+        return {'primary': a:args[0], 'url': a:args[1], 'focus': ''}
     endif
 
     if len(a:args) == 1
-        if s:is_url(a:args[0])
-            return {a:primary_key: '', 'url': a:args[0], 'focus': a:primary_key}
+        if a:kind.is_target(a:args[0])
+            return {'primary': '', 'url': a:args[0], 'focus': 'primary'}
         endif
-        return {a:primary_key: a:args[0], 'url': '', 'focus': 'url'}
+        return {'primary': a:args[0], 'url': '', 'focus': 'url'}
     endif
 
     return {}
@@ -124,45 +135,53 @@ function! s:build_code_block_spec(args) abort
         return {'error': 'MDCode accepts at most 1 argument: [language]'}
     endif
 
-    return {'fence': '```' . get(a:args, 0, '')}
+    return {'lang': get(a:args, 0, '')}
 endfunction
 
-function! s:parse_command_args(raw_args) abort
+" コマンド引数を空白区切りで分割する。
+" - 引用符（" / '）はトークンの先頭にあるときだけ引用符として働く
+"   （"Bob's" のような語中のアポストロフィはそのまま文字として扱う）
+" - "\" は引用符・空白・"\" の直前でのみエスケープとして働く
+"   （"C:\img\a.png" のようなパスのバックスラッシュは保持する）
+function! s:parse_command_args(raw_args, cmd_name) abort
     let l:args = []
     let l:current = ''
     let l:quote = ''
-    let l:escape = 0
+    let l:in_token = 0
+    let l:chars = split(a:raw_args, '\zs')
+    let l:i = 0
 
-    for l:ch in split(a:raw_args, '\zs')
-        if l:escape
-            let l:current .= l:ch
-            let l:escape = 0
-        elseif l:ch ==# '\'
-            let l:escape = 1
+    while l:i < len(l:chars)
+        let l:ch = l:chars[l:i]
+        let l:next = get(l:chars, l:i + 1, '')
+        if l:ch ==# '\' && (l:next ==# '\' || l:next ==# '"' || l:next ==# "'" || l:next =~# '^\s$')
+            let l:current .= l:next
+            let l:in_token = 1
+            let l:i += 1
         elseif !empty(l:quote)
             if l:ch ==# l:quote
                 let l:quote = ''
             else
                 let l:current .= l:ch
             endif
-        elseif l:ch ==# '"' || l:ch ==# "'"
+        elseif !l:in_token && (l:ch ==# '"' || l:ch ==# "'")
             let l:quote = l:ch
+            let l:in_token = 1
         elseif l:ch =~# '\s'
             if !empty(l:current)
                 call add(l:args, l:current)
-                let l:current = ''
             endif
+            let l:current = ''
+            let l:in_token = 0
         else
             let l:current .= l:ch
+            let l:in_token = 1
         endif
-    endfor
-
-    if l:escape
-        let l:current .= '\'
-    endif
+        let l:i += 1
+    endwhile
 
     if !empty(l:quote)
-        return {'error': 'MDLink has an unmatched quote in its arguments'}
+        return {'error': a:cmd_name . ' has an unmatched quote in its arguments'}
     endif
 
     if !empty(l:current)
@@ -172,9 +191,23 @@ function! s:parse_command_args(raw_args) abort
     return {'args': l:args}
 endfunction
 
-function! s:split_by_visual_cols(line, from_col, to_col) abort
-    let l:start_char = charidx(a:line, max([a:from_col - 1, 0]))
-    let l:end_char = charidx(a:line, max([a:to_col - 1, 0])) + 1
+" バイト位置（0始まり）を文字位置へ変換する。行末以降は行の文字数を返す
+" （charidx() は範囲外で -1 を返し、その扱いが Vim のバージョンで異なるため）
+function! s:byte_to_char_index(line, byte_idx) abort
+    if a:byte_idx >= strlen(a:line)
+        return strchars(a:line)
+    endif
+    return charidx(a:line, max([a:byte_idx, 0]))
+endfunction
+
+" from_col / to_col は 1 始まりのバイト桁。end_inclusive が偽の場合、
+" to_col の文字は選択に含めない（'selection' が exclusive のとき）
+function! s:split_by_visual_cols(line, from_col, to_col, end_inclusive) abort
+    let l:start_char = s:byte_to_char_index(a:line, a:from_col - 1)
+    let l:end_char = s:byte_to_char_index(a:line, a:to_col - 1)
+    if a:end_inclusive
+        let l:end_char = min([l:end_char + 1, strchars(a:line)])
+    endif
     let l:selected_len = max([l:end_char - l:start_char, 0])
     return [
         \ strcharpart(a:line, 0, l:start_char),
@@ -182,7 +215,6 @@ function! s:split_by_visual_cols(line, from_col, to_col) abort
         \ strcharpart(a:line, l:end_char),
         \ ]
 endfunction
-
 " 選択範囲のテキストを取得するヘルパー関数
 function! s:get_visual_selection() abort
     let [line_start, column_start] = getpos("'<")[1:2]
@@ -200,12 +232,16 @@ function! s:get_visual_selection() abort
         return [line_start, line_end, lines, prefix, suffix]
     endif
 
-    " 選択範囲が1行の場合
+    " 'selection' が exclusive の場合、'> は選択終端の1文字先を指す。
+    " ただし開始と終了が同じ位置のときは、Vim 本体と同様にその1文字を選択とみなす
+    let l:end_inclusive = &selection !=# 'exclusive'
+        \ || (line_start == line_end && column_start == column_end)
+
     if line_start == line_end
-        let [prefix, lines[0], suffix] = s:split_by_visual_cols(lines[0], column_start, column_end)
+        let [prefix, lines[0], suffix] = s:split_by_visual_cols(lines[0], column_start, column_end, l:end_inclusive)
     else
-        let [prefix, lines[0], _] = s:split_by_visual_cols(lines[0], column_start, strlen(lines[0]))
-        let [_, lines[-1], suffix] = s:split_by_visual_cols(lines[-1], 1, column_end)
+        let [prefix, lines[0], _] = s:split_by_visual_cols(lines[0], column_start, strlen(lines[0]), 1)
+        let [_, lines[-1], suffix] = s:split_by_visual_cols(lines[-1], 1, column_end, l:end_inclusive)
     endif
 
     return [line_start, line_end, lines, prefix, suffix]
@@ -226,7 +262,6 @@ endfunction
 " カーソル位置にテキストを挿入するヘルパー関数
 function! s:insert_at_cursor(text) abort
     let pos = getpos('.')
-    let line = pos[1] - 1
     let col = pos[2] - 1
 
     let current_line = getline('.')
@@ -257,8 +292,7 @@ function! s:replace_lines(start_line, end_line, new_lines) abort
 endfunction
 
 " 共通の選択範囲処理関数
-function! s:process_visual_selection(process_fn, opts, ...) abort
-    let l:PostProcess = a:0 > 0 ? a:1 : v:null
+function! s:process_visual_selection(process_fn, opts) abort
     if s:has_visual_selection(a:opts)
         let [start_line, end_line, lines, prefix, suffix] = s:get_visual_selection()
         if len(lines) > 0
@@ -269,9 +303,6 @@ function! s:process_visual_selection(process_fn, opts, ...) abort
                 let new_lines[-1] = new_lines[-1] . suffix
             endif
             call s:replace_lines(start_line, end_line, new_lines)
-            if type(l:PostProcess) == type(function('tr'))
-                call l:PostProcess(start_line)
-            endif
             return 1
         endif
     endif
@@ -362,9 +393,19 @@ function! s:parse_basic_image(text) abort
 endfunction
 
 function! s:toggle_wrapped_text(text, prefix, suffix) abort
-    " '~' は magic 正規表現で「直前の :s 置換文字列」を指すメタ文字のため、
-    " 打ち消し線(~~)のトグル解除を正しく動かすにはエスケープ対象に含める必要がある
-    let l:pattern = '^' . escape(a:prefix, '\*`[]~') . '\(.*\)' . escape(a:suffix, '\*`[]~') . '$'
+    " `**bold**` は斜体ではない。先頭・末尾の "*" が奇数個のときだけ斜体として
+    " 扱い、偶数個なら未ラップとみなして `***bold***` にする
+    if a:prefix ==# '*' && a:suffix ==# '*'
+        let l:lead = strlen(matchstr(a:text, '^\*\+'))
+        let l:trail = strlen(matchstr(a:text, '\*\+$'))
+        if min([l:lead, l:trail]) % 2 == 0
+            return ''
+        endif
+    endif
+
+    " \V（very nomagic）では "\" 以外がすべてリテラルになるため、"~"
+    " （直前の :s 置換文字列）や "*" "[" を個別にエスケープする必要がない
+    let l:pattern = '\V\^' . escape(a:prefix, '\') . '\(\.\*\)' . escape(a:suffix, '\') . '\$'
     let l:match = matchlist(a:text, l:pattern)
     return len(l:match) > 0 ? l:match[1] : ''
 endfunction
@@ -394,25 +435,110 @@ function! s:normalize_heading_line(line, level) abort
     return l:parts[1] . repeat('#', a:level) . ' ' . l:parts[2]
 endfunction
 
-function! s:toggle_bullet_line(line) abort
-    if a:line =~ '^\s*$'
-        return a:line
+" 番号付きリストのマーカーとして認識するパターン。既定（numeric）は数字のみ。
+" 英単語で始まる文（"Yes. I agree." 等）を番号付き行と誤認して本文を
+" 消さないよう、英字マーカーは fancy 指定時に限り、かつ短いものだけ認める
+function! s:number_marker_pattern() abort
+    if get(g:, 'amnesia_number_style', 'numeric') ==# 'fancy'
+        return '\%(\d\+\|\l\{1,2}\|[ivxlcdm]\+\)'
     endif
-    let l:match = matchlist(a:line, '^\(\s*\)-\s\+\(.*\)$')
-    if len(l:match) > 0
-        return l:match[1] . l:match[2]
-    endif
-    let l:parts = matchlist(a:line, '^\(\s*\)\(.*\)$')
-    return l:parts[1] . '- ' . l:parts[2]
+    return '\d\+'
 endfunction
 
-function! s:strip_number_prefix(line) abort
-    let l:match = matchlist(a:line, '^\(\s*\)\([[:alnum:]]\+\)\.\s\+\(.*\)$')
-    if len(l:match) > 0
-        return [l:match[1], l:match[3]]
+" 行をリスト要素として分解する。
+" kind は 'check' / 'bullet' / 'number' / 'none' のいずれか
+function! s:parse_list_line(line) abort
+    " "]" の直後は空白か行末に限る（"[x](url)" のようなリンクを誤認しない）
+    let l:m = matchlist(a:line, '^\(\s*\)\%([-*+]\s\+\)\=\[\([ xX]\)\]\%(\s\+\(.*\)\)\=$')
+    if !empty(l:m)
+        return {'indent': l:m[1], 'kind': 'check', 'checked': l:m[2] !=# ' ', 'body': l:m[3]}
     endif
-    let l:parts = matchlist(a:line, '^\(\s*\)\(.*\)$')
-    return [l:parts[1], l:parts[2]]
+
+    let l:m = matchlist(a:line, '^\(\s*\)[-*+]\%(\s\+\(.*\)\)\=$')
+    if !empty(l:m)
+        return {'indent': l:m[1], 'kind': 'bullet', 'checked': 0, 'body': l:m[2]}
+    endif
+
+    let l:m = matchlist(a:line, '^\(\s*\)' . s:number_marker_pattern() . '\.\s\+\(.*\)$')
+    if !empty(l:m)
+        return {'indent': l:m[1], 'kind': 'number', 'checked': 0, 'body': l:m[2]}
+    endif
+
+    let l:m = matchlist(a:line, '^\(\s*\)\(.*\)$')
+    return {'indent': l:m[1], 'kind': 'none', 'checked': 0, 'body': l:m[2]}
+endfunction
+
+" 箇条書き / チェックボックスのトグル。非空行がすべて対象の状態なら
+" マーカーを外し、そうでなければ全行を対象の状態へ揃える。
+" 他種のリストマーカー（"*" "1." 等）は二重にせず付け替える
+function! s:toggle_list_lines(lines, kind, checked) abort
+    let l:items = map(copy(a:lines), {_, line -> s:is_blank(line) ? {} : s:parse_list_line(line)})
+
+    let l:all_set = 0
+    for l:item in l:items
+        if empty(l:item)
+            continue
+        endif
+        let l:all_set = l:item.kind ==# a:kind && (a:kind !=# 'check' || l:item.checked == a:checked)
+        if !l:all_set
+            break
+        endif
+    endfor
+
+    let l:marker = a:kind ==# 'check' ? '- [' . (a:checked ? 'x' : ' ') . '] ' : '- '
+    let l:result = []
+    for l:i in range(len(a:lines))
+        let l:item = l:items[l:i]
+        if empty(l:item)
+            call add(l:result, a:lines[l:i])
+        elseif l:all_set
+            call add(l:result, l:item.indent . l:item.body)
+        else
+            call add(l:result, l:item.indent . l:marker . l:item.body)
+        endif
+    endfor
+    return l:result
+endfunction
+
+" 引用のトグル。非空行がすべて引用済みなら解除し、そうでなければ未引用の
+" 行に付与する。非空行に挟まれた空行にも ">" を付けて、段落をまたいでも
+" 1つの引用ブロックになるようにする
+function! s:toggle_quote_lines(lines) abort
+    let l:first = -1
+    let l:last = -1
+    let l:all_quoted = 1
+    for l:i in range(len(a:lines))
+        if s:is_blank(a:lines[l:i])
+            continue
+        endif
+        let l:first = l:first == -1 ? l:i : l:first
+        let l:last = l:i
+        if a:lines[l:i] !~# '^\s*>'
+            let l:all_quoted = 0
+        endif
+    endfor
+
+    if l:first == -1
+        return copy(a:lines)
+    endif
+
+    if l:all_quoted
+        return map(copy(a:lines), {_, line -> substitute(line, '^\(\s*\)>\s*', '\1', '')})
+    endif
+
+    let l:result = []
+    for l:i in range(len(a:lines))
+        let l:line = a:lines[l:i]
+        if s:is_blank(l:line)
+            call add(l:result, l:i > l:first && l:i < l:last ? '>' : l:line)
+        elseif l:line =~# '^\s*>'
+            call add(l:result, l:line)
+        else
+            let l:parts = matchlist(l:line, '^\(\s*\)\(.*\)$')
+            call add(l:result, l:parts[1] . '> ' . l:parts[2])
+        endif
+    endfor
+    return l:result
 endfunction
 
 function! s:to_alpha(index) abort
@@ -485,10 +611,10 @@ function! s:build_numbered_lines(lines) abort
                 return {'error': l:indent_info.error}
             endif
             let l:min_indent = l:min_indent == -1 ? l:indent_info.width : min([l:min_indent, l:indent_info.width])
-            let [l:indent, l:body] = s:strip_number_prefix(l:line)
+            " 既存のリストマーカー（箇条書き・チェックボックス・番号）は外して付け替える
             call add(l:entries, {
-                \ 'indent': strlen(l:indent),
-                \ 'body': l:body,
+                \ 'indent': l:indent_info.width,
+                \ 'body': s:parse_list_line(l:line).body,
                 \ })
         endif
     endfor
@@ -524,49 +650,13 @@ function! s:build_numbered_lines(lines) abort
             endif
         endfor
         let l:marker = s:format_number_marker(l:depth, l:index)
-        let l:indent = repeat(' ', l:depth * l:unit)
+        " 選択範囲全体の基底インデント（min_indent）は保持する
+        let l:indent = repeat(' ', l:min_indent + l:depth * l:unit)
         call add(l:numbered_lines, l:indent . l:marker . '. ' . l:entry.body)
         let l:prev_depth = l:depth
     endfor
 
     return {'lines': l:numbered_lines}
-endfunction
-
-function! s:normalize_checkbox_line(line, checked) abort
-    if a:line =~ '^\s*$'
-        return a:line
-    endif
-    let l:match = matchlist(a:line, '^\(\s*\)\%([-*+]\s*\)\?\[\([ xX]\)\]\s*\(.*\)$')
-    let l:mark = a:checked ? 'x' : ' '
-    if len(l:match) > 0
-        " 同じ状態の再適用はトグル解除（bullet/quoteと一貫）
-        if tolower(l:match[2]) ==# l:mark
-            return l:match[1] . l:match[3]
-        endif
-        return l:match[1] . '- [' . l:mark . '] ' . l:match[3]
-    endif
-
-    " 既存の箇条書き行はマーカーを取り除いてから昇格させる
-    " （そのままだと "- [ ] - foo" のように箇条書きマーカーが二重に残ってしまう）
-    let l:bullet_match = matchlist(a:line, '^\(\s*\)[-*+]\s\+\(.*\)$')
-    if len(l:bullet_match) > 0
-        return l:bullet_match[1] . '- [' . l:mark . '] ' . l:bullet_match[2]
-    endif
-
-    let l:parts = matchlist(a:line, '^\(\s*\)\(.*\)$')
-    return l:parts[1] . '- [' . l:mark . '] ' . l:parts[2]
-endfunction
-
-function! s:toggle_quote_line(line) abort
-    if a:line =~ '^\s*$'
-        return a:line
-    endif
-    let l:match = matchlist(a:line, '^\(\s*\)>\s*\(.*\)$')
-    if len(l:match) > 0
-        return l:match[1] . l:match[2]
-    endif
-    let l:parts = matchlist(a:line, '^\(\s*\)\(.*\)$')
-    return l:parts[1] . '> ' . l:parts[2]
 endfunction
 
 function! s:split_csv_line(line) abort
@@ -746,153 +836,133 @@ endfunction
 
 " コードブロックを挿入
 function! amnesia#code_block(opts, ...) abort
-    let l:raw_args = a:0 > 0 ? a:1 : ''
-    let l:parsed = s:parse_command_args(l:raw_args)
+    let l:parsed = s:parse_command_args(a:0 > 0 ? a:1 : '', 'MDCode')
     if has_key(l:parsed, 'error')
-        call s:error(substitute(l:parsed.error, '^MDLink', 'MDCode', ''))
+        call s:error(l:parsed.error)
         return
     endif
 
-    let l:code_spec = s:build_code_block_spec(get(l:parsed, 'args', []))
+    let l:code_spec = s:build_code_block_spec(l:parsed.args)
     if has_key(l:code_spec, 'error')
         call s:error(l:code_spec.error)
         return
     endif
+    let l:lang = l:code_spec.lang
 
-    let processed = s:process_line_range(
-        \ {lines -> s:process_code_block(lines, l:code_spec.fence)},
+    let l:processed = s:process_line_range(
+        \ {lines -> s:process_code_block(lines, l:lang)},
         \ a:opts,
         \ {start_line -> cursor(start_line + 1, 1)}
         \ )
-
-    if !processed
-        " 通常モードの場合は従来の動作
-        let pos = getpos('.')
-        let line = pos[1] - 1
-        let col = pos[2] - 1
-
-        let current_line = getline('.')
-        let lines = [
-            \ strpart(current_line, 0, col) . l:code_spec.fence,
-            \ '',
-            \ '```' . strpart(current_line, col)
-            \ ]
-
-        call setline('.', lines[0])
-        call append(pos[1], lines[1:])
-        call s:move_cursor_and_startinsert(pos[1] + 1, 0)
-    endif
-endfunction
-
-function! s:process_code_block(lines, fence) abort
-    call insert(a:lines, a:fence, 0)
-    call add(a:lines, '```')
-    return a:lines
-endfunction
-
-" 見出し1を挿入
-function! amnesia#h1(opts) abort
-    if s:reject_explicit_line_range(a:opts, 'MDH1')
+    if l:processed
         return
     endif
-    if !s:process_visual_selection_lines({lines -> map(copy(lines), 's:normalize_heading_line(v:val, 1)')}, a:opts)
-        call s:transform_current_line(function('s:normalize_h1_current_line'))
+
+    " 範囲なし：空行ならその場に、本文のある行ならその下にブロックを挿入する
+    " （行の途中で分断すると "a```" のようにフェンスとして成立しなくなるため）
+    let l:line_num = line('.')
+    if s:is_blank(getline(l:line_num))
+        call setline(l:line_num, '```' . l:lang)
+        call append(l:line_num, ['', '```'])
+        call s:move_cursor_and_startinsert(l:line_num + 1, 0)
+    else
+        call append(l:line_num, ['```' . l:lang, '', '```'])
+        call s:move_cursor_and_startinsert(l:line_num + 2, 0)
     endif
 endfunction
 
-" 見出し2を挿入
-function! amnesia#h2(opts) abort
-    if s:reject_explicit_line_range(a:opts, 'MDH2')
+" 包む対象にフェンス行が含まれる場合は、それより長いフェンスを使う
+function! s:code_fence(lines) abort
+    let l:longest = 2
+    for l:line in a:lines
+        let l:longest = max([l:longest, strlen(matchstr(l:line, '^\s*\zs`\{3,}'))])
+    endfor
+    return repeat('`', l:longest + 1)
+endfunction
+
+function! s:process_code_block(lines, lang) abort
+    let l:fence = s:code_fence(a:lines)
+    return [l:fence . a:lang] + a:lines + [l:fence]
+endfunction
+
+" 見出し（MDH1〜MDH6）を設定
+function! amnesia#heading(level, opts) abort
+    if s:reject_explicit_line_range(a:opts, 'MDH' . a:level)
         return
     endif
-    if !s:process_visual_selection_lines({lines -> map(copy(lines), 's:normalize_heading_line(v:val, 2)')}, a:opts)
-        call s:transform_current_line(function('s:normalize_h2_current_line'))
+    let l:level = a:level
+    let l:processed = s:process_visual_selection_lines(
+        \ {lines -> map(copy(lines), {_, line -> s:normalize_heading_line(line, l:level)})},
+        \ a:opts
+        \ )
+    if !l:processed
+        call s:transform_current_line({line -> s:normalize_heading_line(line, l:level)})
     endif
 endfunction
 
-" 見出し3を挿入
-function! amnesia#h3(opts) abort
-    if s:reject_explicit_line_range(a:opts, 'MDH3')
-        return
-    endif
-    if !s:process_visual_selection_lines({lines -> map(copy(lines), 's:normalize_heading_line(v:val, 3)')}, a:opts)
-        call s:transform_current_line(function('s:normalize_h3_current_line'))
-    endif
-endfunction
-
-" 見出し4を挿入
-function! amnesia#h4(opts) abort
-    if s:reject_explicit_line_range(a:opts, 'MDH4')
-        return
-    endif
-    if !s:process_visual_selection_lines({lines -> map(copy(lines), 's:normalize_heading_line(v:val, 4)')}, a:opts)
-        call s:transform_current_line(function('s:normalize_h4_current_line'))
-    endif
-endfunction
-
-" 見出し5を挿入
-function! amnesia#h5(opts) abort
-    if s:reject_explicit_line_range(a:opts, 'MDH5')
-        return
-    endif
-    if !s:process_visual_selection_lines({lines -> map(copy(lines), 's:normalize_heading_line(v:val, 5)')}, a:opts)
-        call s:transform_current_line(function('s:normalize_h5_current_line'))
-    endif
-endfunction
-
-" 見出し6を挿入
-function! amnesia#h6(opts) abort
-    if s:reject_explicit_line_range(a:opts, 'MDH6')
-        return
-    endif
-    if !s:process_visual_selection_lines({lines -> map(copy(lines), 's:normalize_heading_line(v:val, 6)')}, a:opts)
-        call s:transform_current_line(function('s:normalize_h6_current_line'))
+" 行単位コマンド共通：範囲（ビジュアル選択 / Ex 範囲）があればその行全体へ、
+" なければカーソル行へ Fn（行リスト -> 行リスト）を適用する
+function! s:apply_line_command(Fn, opts) abort
+    if !s:process_line_range(a:Fn, a:opts)
+        let l:line_num = line('.')
+        call s:replace_lines(l:line_num, l:line_num, a:Fn([getline(l:line_num)]))
+        call cursor(l:line_num, 1)
     endif
 endfunction
 
 " 箇条書きを挿入
 function! amnesia#bullet(opts) abort
-    if !s:process_line_range({lines -> map(copy(lines), 's:toggle_bullet_line(v:val)')}, a:opts)
-        call s:transform_current_line(function('s:toggle_bullet_line'))
-    endif
+    call s:apply_line_command({lines -> s:toggle_list_lines(lines, 'bullet', 0)}, a:opts)
+endfunction
+
+" チェックボックスを挿入
+function! amnesia#checkbox(opts) abort
+    call s:apply_line_command({lines -> s:toggle_list_lines(lines, 'check', 0)}, a:opts)
+endfunction
+
+" 完了済みチェックボックスを挿入
+function! amnesia#checkbox_done(opts) abort
+    call s:apply_line_command({lines -> s:toggle_list_lines(lines, 'check', 1)}, a:opts)
+endfunction
+
+" 引用を挿入
+function! amnesia#quote(opts) abort
+    call s:apply_line_command(function('s:toggle_quote_lines'), a:opts)
 endfunction
 
 " 番号付きリストを挿入
 function! amnesia#numbered(opts) abort
-    if get(a:opts, 'range', 0) > 0
-        let l:start_line = a:opts.line1
-        let l:end_line = a:opts.line2
-        let l:lines = getline(l:start_line, l:end_line)
+    let l:has_range = get(a:opts, 'range', 0) > 0
+    let l:start_line = l:has_range ? a:opts.line1 : line('.')
+    let l:end_line = l:has_range ? a:opts.line2 : line('.')
+    let l:lines = getline(l:start_line, l:end_line)
 
-        " 選択範囲の非空行がすべて既に番号付きなら、トグル解除として番号を外す
-        if s:all_non_blank_numbered(l:lines)
-            call s:replace_lines(l:start_line, l:end_line, s:strip_numbered_lines(l:lines))
-            call cursor(l:start_line, 1)
-            return
-        endif
-
+    if s:all_non_blank_numbered(l:lines)
+        " 非空行がすべて既に番号付きなら、トグル解除として番号を外す
+        let l:new_lines = s:strip_numbered_lines(l:lines)
+    elseif !l:has_range
+        " カーソル行のみ：インデント（タブ含む）はそのままに "1." を付ける
+        let l:item = s:parse_list_line(l:lines[0])
+        let l:new_lines = [l:item.indent . '1. ' . l:item.body]
+    else
         let l:numbered_result = s:build_numbered_lines(l:lines)
         if has_key(l:numbered_result, 'error')
             call s:error(l:numbered_result.error)
             return
         endif
-        call s:replace_lines(l:start_line, l:end_line, l:numbered_result.lines)
-        call cursor(l:start_line, 1)
-    else
-        call s:transform_current_line(function('s:toggle_current_numbered_line'))
+        let l:new_lines = l:numbered_result.lines
     endif
-endfunction
 
-function! s:line_is_numbered(line) abort
-    return a:line =~# '^\s*[[:alnum:]]\+\.\s\+\S'
+    call s:replace_lines(l:start_line, l:end_line, l:new_lines)
+    call cursor(l:start_line, 1)
 endfunction
 
 function! s:all_non_blank_numbered(lines) abort
     let l:has_non_blank = 0
     for l:line in a:lines
-        if l:line !~ '^\s*$'
+        if !s:is_blank(l:line)
             let l:has_non_blank = 1
-            if !s:line_is_numbered(l:line)
+            if s:parse_list_line(l:line).kind !=# 'number'
                 return 0
             endif
         endif
@@ -903,75 +973,14 @@ endfunction
 function! s:strip_numbered_lines(lines) abort
     let l:result = []
     for l:line in a:lines
-        if l:line =~ '^\s*$'
+        if s:is_blank(l:line)
             call add(l:result, l:line)
         else
-            let [l:indent, l:body] = s:strip_number_prefix(l:line)
-            call add(l:result, l:indent . l:body)
+            let l:item = s:parse_list_line(l:line)
+            call add(l:result, l:item.indent . l:item.body)
         endif
     endfor
     return l:result
-endfunction
-
-function! s:toggle_current_numbered_line(line) abort
-    let [l:indent, l:body] = s:strip_number_prefix(a:line)
-    if s:line_is_numbered(a:line)
-        return l:indent . l:body
-    endif
-    return l:indent . '1. ' . l:body
-endfunction
-
-function! s:normalize_h1_current_line(line) abort
-    return s:normalize_heading_line(a:line, 1)
-endfunction
-
-function! s:normalize_h2_current_line(line) abort
-    return s:normalize_heading_line(a:line, 2)
-endfunction
-
-function! s:normalize_h3_current_line(line) abort
-    return s:normalize_heading_line(a:line, 3)
-endfunction
-
-function! s:normalize_h4_current_line(line) abort
-    return s:normalize_heading_line(a:line, 4)
-endfunction
-
-function! s:normalize_h5_current_line(line) abort
-    return s:normalize_heading_line(a:line, 5)
-endfunction
-
-function! s:normalize_h6_current_line(line) abort
-    return s:normalize_heading_line(a:line, 6)
-endfunction
-
-function! s:normalize_checkbox_unchecked_current_line(line) abort
-    return s:normalize_checkbox_line(a:line, 0)
-endfunction
-
-function! s:normalize_checkbox_checked_current_line(line) abort
-    return s:normalize_checkbox_line(a:line, 1)
-endfunction
-
-" チェックボックスを挿入
-function! amnesia#checkbox(opts) abort
-    if !s:process_line_range({lines -> map(copy(lines), 's:normalize_checkbox_line(v:val, 0)')}, a:opts)
-        call s:transform_current_line(function('s:normalize_checkbox_unchecked_current_line'))
-    endif
-endfunction
-
-" 完了済みチェックボックスを挿入
-function! amnesia#checkbox_done(opts) abort
-    if !s:process_line_range({lines -> map(copy(lines), 's:normalize_checkbox_line(v:val, 1)')}, a:opts)
-        call s:transform_current_line(function('s:normalize_checkbox_checked_current_line'))
-    endif
-endfunction
-
-" 引用を挿入
-function! amnesia#quote(opts) abort
-    if !s:process_line_range({lines -> map(copy(lines), 's:toggle_quote_line(v:val)')}, a:opts)
-        call s:transform_current_line(function('s:toggle_quote_line'))
-    endif
 endfunction
 
 " 太字を挿入
@@ -1026,13 +1035,15 @@ endfunction
 
 " link と image は "[primary](url)" 形式の挿入・選択変換・トグルという
 " 同一の骨格を持つため、種別ごとの差分（プレフィックス・キー名・正規表現・
-" トグル時にどちらのグループを残すか）だけを spec として渡して共有する
+" リンク先の判定・トグル時にどちらのグループを残すか）だけを spec として
+" 渡して共有する
 function! s:link_kind() abort
     return {
         \ 'cmd': 'MDLink',
         \ 'prefix': '',
         \ 'primary_key': 'text',
         \ 'parse_basic': function('s:parse_basic_link'),
+        \ 'is_target': function('s:is_url'),
         \ 'toggle_group': 1,
         \ }
 endfunction
@@ -1043,28 +1054,28 @@ function! s:image_kind() abort
         \ 'prefix': '!',
         \ 'primary_key': 'alt',
         \ 'parse_basic': function('s:parse_basic_image'),
+        \ 'is_target': function('s:is_image_target'),
         \ 'toggle_group': 2,
         \ }
 endfunction
 
+" 選択行を変換する。戻り値の focus は変換後にカーソルを移す空欄
+" （'primary' / 'url' / ''）、primary は "[...]" に入れたテキスト
 function! s:process_bracket_lines(kind, lines) abort
     if len(a:lines) == 1
         let l:match = a:kind.parse_basic(a:lines[0])
         if len(l:match) > 0
-            let s:bracket_post_action = 'toggle'
-            return [l:match[a:kind.toggle_group]]
+            return {'lines': [l:match[a:kind.toggle_group]], 'focus': '', 'primary': ''}
         endif
     endif
     let l:selected = s:get_selection_text(a:lines)
     if empty(l:selected)
-        return a:lines
+        return {'lines': a:lines, 'focus': '', 'primary': ''}
     endif
-    if s:is_url(l:selected)
-        let s:bracket_post_action = a:kind.primary_key
-        return [a:kind.prefix . '[](' . l:selected . ')']
+    if a:kind.is_target(l:selected)
+        return {'lines': [a:kind.prefix . '[](' . l:selected . ')'], 'focus': 'primary', 'primary': ''}
     endif
-    let s:bracket_post_action = 'url'
-    return [a:kind.prefix . '[' . l:selected . ']()']
+    return {'lines': [a:kind.prefix . '[' . l:selected . ']()'], 'focus': 'url', 'primary': l:selected}
 endfunction
 
 function! s:insert_bracket(opts, raw_args, kind) abort
@@ -1072,41 +1083,36 @@ function! s:insert_bracket(opts, raw_args, kind) abort
         return
     endif
 
-    let l:parsed = s:parse_command_args(a:raw_args)
+    let l:parsed = s:parse_command_args(a:raw_args, a:kind.cmd)
     if has_key(l:parsed, 'error')
-        call s:error(substitute(l:parsed.error, '^MDLink', a:kind.cmd, ''))
+        call s:error(l:parsed.error)
         return
     endif
 
-    let l:spec = s:build_bracket_insert_spec(a:kind.cmd, a:kind.primary_key, get(l:parsed, 'args', []))
+    let l:spec = s:build_bracket_insert_spec(a:kind, l:parsed.args)
     if has_key(l:spec, 'error')
         call s:error(l:spec.error)
         return
     endif
     if !empty(l:spec)
         let l:start_col = col('.') - 1
-        call s:insert_at_cursor(a:kind.prefix . '[' . get(l:spec, a:kind.primary_key, '') . '](' . get(l:spec, 'url', '') . ')')
-        if get(l:spec, 'focus', '') ==# a:kind.primary_key
-            call s:move_cursor_to_bracket_open(line('.'), l:start_col)
-        elseif get(l:spec, 'focus', '') ==# 'url'
-            call s:move_cursor_to_paren_open(line('.'), l:start_col)
+        call s:insert_at_cursor(a:kind.prefix . '[' . l:spec.primary . '](' . l:spec.url . ')')
+        if !empty(l:spec.focus)
+            call s:focus_bracket(line('.'), l:start_col, a:kind, l:spec.primary, l:spec.focus)
         endif
         return
     endif
 
     if s:has_visual_selection(a:opts)
         let [start_line, end_line, lines, prefix, suffix] = s:get_visual_selection()
-        let s:bracket_post_action = ''
-        let l:new_lines = s:process_bracket_lines(a:kind, lines)
+        let l:result = s:process_bracket_lines(a:kind, lines)
+        let l:new_lines = l:result.lines
         if len(l:new_lines) > 0
-            let l:start_col = strlen(prefix)
             let l:new_lines[0] = prefix . l:new_lines[0]
             let l:new_lines[-1] .= suffix
             call s:replace_lines(start_line, end_line, l:new_lines)
-            if get(s:, 'bracket_post_action', '') ==# a:kind.primary_key
-                call s:move_cursor_to_bracket_open(start_line, l:start_col)
-            elseif get(s:, 'bracket_post_action', '') ==# 'url'
-                call s:move_cursor_to_paren_open(start_line, l:start_col)
+            if !empty(l:result.focus)
+                call s:focus_bracket(start_line, strlen(prefix), a:kind, l:result.primary, l:result.focus)
             else
                 call cursor(start_line, 1)
             endif
@@ -1116,7 +1122,7 @@ function! s:insert_bracket(opts, raw_args, kind) abort
 
     let l:start_col = col('.') - 1
     call s:insert_at_cursor(a:kind.prefix . '[]()')
-    call s:move_cursor_to_bracket_open(line('.'), l:start_col)
+    call s:focus_bracket(line('.'), l:start_col, a:kind, '', 'primary')
 endfunction
 
 " リンクを挿入
@@ -1129,14 +1135,17 @@ function! amnesia#image(opts, ...) abort
     call s:insert_bracket(a:opts, a:0 > 0 ? a:1 : '', s:image_kind())
 endfunction
 
-" 水平線を挿入（行中に挿すとMDが壊れるためカーソル行の下に1行で挿入）
+" 水平線をカーソル行の下に挿入する。本文の直下に "---" を置くと直前の行が
+" Setext 記法の見出し（H2）として解釈されるため、非空行の下では空行を挟む
 function! amnesia#hr(opts) abort
     if get(a:opts, 'range', 0) > 0
         call s:error('MDHR does not support line ranges')
         return
     endif
-    call append(line('.'), '---')
-    call cursor(line('.') + 1, 1)
+    let l:line_num = line('.')
+    let l:new_lines = s:is_blank(getline(l:line_num)) ? ['---'] : ['', '---']
+    call append(l:line_num, l:new_lines)
+    call cursor(l:line_num + len(l:new_lines), 1)
 endfunction
 
 " MDCode の言語名補完
@@ -1150,15 +1159,28 @@ endfunction
 
 " テーブルを挿入
 function! amnesia#table(opts) abort
-    if !s:process_line_range(function('s:process_table'), a:opts)
-        let line = line('.') - 1
-        let table_lines = [
-            \ '| Header1 | Header2 |',
-            \ '| ------- | ------- |',
-            \ '| Cell1   | Cell2   |'
-            \ ]
-        call append(line, table_lines)
+    if get(a:opts, 'range', 0) > 0
+        " 空行だけの範囲は変換結果が空になり、行が削除されてしまうため拒否する
+        if empty(filter(getline(a:opts.line1, a:opts.line2), {_, line -> !s:is_blank(line)}))
+            call s:error('MDTable requires at least one non-empty line')
+            return
+        endif
+        call s:process_line_range(function('s:process_table'), a:opts)
+        return
     endif
+
+    " 範囲なし：雛形をカーソル行の下に挿入し、先頭セルへカーソルを移す
+    let l:line_num = line('.')
+    let l:table_lines = [
+        \ '| Header1 | Header2 |',
+        \ '| ------- | ------- |',
+        \ '| Cell1   | Cell2   |'
+        \ ]
+    if !s:is_blank(getline(l:line_num))
+        call insert(l:table_lines, '', 0)
+    endif
+    call append(l:line_num, l:table_lines)
+    call cursor(l:line_num + len(l:table_lines) - 2, 3)
 endfunction
 
 function! s:process_table(lines) abort
@@ -1236,3 +1258,6 @@ function! amnesia#indent_tree(opts) abort
     call s:replace_lines(start_line, end_line, l:tree_lines)
     call cursor(start_line, 1)
 endfunction
+
+let &cpo = s:save_cpo
+unlet s:save_cpo
